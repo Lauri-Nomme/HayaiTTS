@@ -25,6 +25,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
+        android:usesCleartextTraffic="true"
         android:name=".app.HayaiTtsApplication"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
@@ -146,6 +147,17 @@
             <intent-filter>
                 <action android:name="dev.ahmedmohamed.hayaitts.action.CANCEL_DOWNLOAD" />
                 <action android:name="dev.ahmedmohamed.hayaitts.action.RETRY_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Runtime configuration for the optional remote TTS provider.
+             Exported so `adb shell am broadcast` can set the URL without a
+             rebuild; it only writes a URL preference. -->
+        <receiver
+            android:name=".tts.RemoteConfigReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.ahmedmohamed.hayaitts.SET_REMOTE_TTS" />
             </intent-filter>
         </receiver>
     </application>

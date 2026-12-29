@@ -1,12 +1,14 @@
 package dev.ahmedmohamed.hayaitts.tts
 
 import android.media.AudioFormat
+import android.provider.Settings
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
 import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import android.speech.tts.Voice
 import co.touchlab.kermit.Logger
+import dev.ahmedmohamed.hayaitts.BuildConfig
 import dev.ahmedmohamed.hayaitts.data.playground.PitchResampler
 import dev.ahmedmohamed.hayaitts.data.playground.VoiceTuning
 import dev.ahmedmohamed.hayaitts.data.playground.VoiceTuningRepository
@@ -15,8 +17,27 @@ import dev.ahmedmohamed.hayaitts.domain.model.InstalledVoice
 import dev.ahmedmohamed.hayaitts.domain.repo.SettingsRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 import org.koin.core.context.GlobalContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+private const val REMOTE_VOICE_PREFIX = "remote:"
+
+/** How long a discovered voice list stays authoritative. */
+private const val REMOTE_VOICE_TTL_MS = 60_000L
+
+/** Bounded so a dead server cannot stall the voice-list binder call. */
+private const val REMOTE_VOICES_CONNECT_TIMEOUT_MS = 800
+private const val REMOTE_VOICES_READ_TIMEOUT_MS = 1_500
 
 /**
  * System-wide TTS engine. Iterates every voice the user has installed
@@ -31,6 +52,58 @@ class HayaiTtsService : TextToSpeechService() {
 
     private val log = Logger.withTag("HayaiTtsService")
 
+    override fun onCreate() {
+        super.onCreate()
+        // Warm the voice cache so the first getVoices() call is instant.
+        val base = remoteBaseUrl()
+        if (base.isNotEmpty()) refreshRemoteVoicesAsync(base)
+    }
+
+    /**
+     * Base URL of an optional remote TTS provider (phoneme-farm), no trailing
+     * slash. Resolved per call so it can change without rebuilding or
+     * restarting the service:
+     *
+     *  1. Settings.Global `hayai_remote_tts_url`
+     *     (`adb shell settings put global hayai_remote_tts_url http://host:8777`)
+     *  2. SharedPreferences `hayai_remote` / `url` — written by the Settings
+     *     screen and by RemoteConfigReceiver (adb broadcast)
+     *  3. BuildConfig.REMOTE_TTS_URL (build-time default, may be empty)
+     */
+    private fun remoteBaseUrl(): String {
+        val global = runCatching {
+            Settings.Global.getString(contentResolver, "hayai_remote_tts_url")
+        }.getOrNull()
+        val stored = getSharedPreferences("hayai_remote", MODE_PRIVATE)
+            .getString("url", null)
+        return (global ?: stored ?: BuildConfig.REMOTE_TTS_URL)
+            .orEmpty()
+            .trim()
+            .trimEnd('/')
+    }
+
+    /** Connection of the utterance currently streaming from the remote server. */
+    @Volatile
+    private var remoteConnection: HttpURLConnection? = null
+
+    // ── Remote voice discovery ─────────────────────────────────────────────
+    // GET {base}/voices is the source of truth. onGetVoices() is a binder
+    // call, so only the first query for a URL touches the network; afterwards
+    // the cache is served and refreshed on a daemon thread.
+    private val remoteVoiceExecutor =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "remote-voices").apply { isDaemon = true }
+        }
+    private val remoteVoiceRefreshInFlight = AtomicBoolean(false)
+
+    @Volatile private var remoteVoiceCache: List<Voice> = emptyList()
+    @Volatile private var remoteVoiceCacheUrl: String = ""
+    @Volatile private var remoteVoiceCacheAt: Long = 0L
+    @Volatile private var remoteVoiceAttemptAt: Long = 0L
+
+    private fun isRemoteVoice(name: String?): Boolean =
+        name != null && name.startsWith(REMOTE_VOICE_PREFIX) && remoteBaseUrl().isNotEmpty()
+
     @Volatile private var stopRequested: Boolean = false
     @Volatile private var lastSelectedVoiceId: String = ""
 
@@ -41,6 +114,11 @@ class HayaiTtsService : TextToSpeechService() {
             requested.isEmpty() -> TextToSpeech.LANG_NOT_SUPPORTED
             voices.any { it.matchesLocale(requested) } -> TextToSpeech.LANG_AVAILABLE
             voices.any { it.matchesLanguage(lang) } -> TextToSpeech.LANG_AVAILABLE
+            // A remote provider makes the engine English-capable even with no
+            // local voices installed (fresh device, remote-only setup).
+            remoteBaseUrl().isNotEmpty() &&
+                requested.startsWith("en", ignoreCase = true) ->
+                TextToSpeech.LANG_AVAILABLE
             else -> TextToSpeech.LANG_NOT_SUPPORTED
         }
     }
@@ -60,8 +138,9 @@ class HayaiTtsService : TextToSpeechService() {
     }
 
     override fun onGetVoices(): List<Voice> {
+        val remote = remoteVoices()
         val voices = runtimeOrNull()?.listAvailableVoices().orEmpty()
-        return voices.flatMap { voice ->
+        return remote + voices.flatMap { voice ->
             if (voice.speakers.size > 1) {
                 voice.speakers.map { speaker ->
                     val voiceName = "${voice.voiceId}#${speaker.id}#${speaker.name}"
@@ -82,9 +161,17 @@ class HayaiTtsService : TextToSpeechService() {
     }
 
     override fun onIsValidVoiceName(name: String?): Int =
-        if (resolveVoiceName(name) != null) TextToSpeech.SUCCESS else TextToSpeech.ERROR
+        if (isRemoteVoice(name) || resolveVoiceName(name) != null) {
+            TextToSpeech.SUCCESS
+        } else {
+            TextToSpeech.ERROR
+        }
 
     override fun onLoadVoice(name: String?): Int {
+        if (isRemoteVoice(name)) {
+            lastSelectedVoiceId = name!!
+            return TextToSpeech.SUCCESS
+        }
         if (resolveVoiceName(name) == null) return TextToSpeech.ERROR
         lastSelectedVoiceId = name!!
         return TextToSpeech.SUCCESS
@@ -120,6 +207,7 @@ class HayaiTtsService : TextToSpeechService() {
 
     override fun onStop() {
         stopRequested = true
+        runCatching { remoteConnection?.disconnect() }
     }
 
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
@@ -129,6 +217,12 @@ class HayaiTtsService : TextToSpeechService() {
         val text = if (rawText.length > MAX_TEXT_LENGTH) {
             rawText.substring(0, MAX_TEXT_LENGTH)
         } else rawText
+
+        val selectedVoiceName = request.voiceName ?: lastSelectedVoiceId
+        if (isRemoteVoice(selectedVoiceName)) {
+            synthesiseRemote(selectedVoiceName!!, text, request.speechRate, callback)
+            return
+        }
 
         val runtime = try {
             SherpaTtsRuntime.get(applicationContext)
@@ -371,6 +465,263 @@ class HayaiTtsService : TextToSpeechService() {
             log.e(t) { "sentence pipelining failed: ${t.message}" }
         }
         return started
+    }
+
+    /**
+     * Voices the server advertises via `GET /voices`, as framework [Voice]s.
+     *
+     * The first query for a configured URL fetches synchronously (bounded by
+     * short timeouts) so the caller sees the full list immediately. Later
+     * queries serve the cache and refresh it in the background once it is
+     * older than [REMOTE_VOICE_TTL_MS]. Until discovery succeeds the legacy
+     * `remote:af` voice is advertised so the provider is never invisible.
+     */
+    private fun remoteVoices(): List<Voice> {
+        val base = remoteBaseUrl()
+        if (base.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
+        synchronized(this) {
+            if (remoteVoiceCacheUrl != base) {
+                remoteVoiceCache = emptyList()
+                remoteVoiceCacheUrl = base
+                remoteVoiceCacheAt = 0L
+                remoteVoiceAttemptAt = 0L
+            }
+            if (remoteVoiceCache.isNotEmpty() && now - remoteVoiceCacheAt < REMOTE_VOICE_TTL_MS) {
+                return remoteVoiceCache
+            }
+            if (remoteVoiceCache.isEmpty() && now - remoteVoiceAttemptAt < REMOTE_VOICE_TTL_MS) {
+                // Discovery failed recently; do not block every caller on it.
+                return fallbackRemoteVoices()
+            }
+            if (remoteVoiceCache.isEmpty()) {
+                val discovered = fetchRemoteVoicesBlocking(base)
+                remoteVoiceAttemptAt = now
+                if (discovered != null && discovered.isNotEmpty()) {
+                    remoteVoiceCache = discovered
+                    remoteVoiceCacheAt = System.currentTimeMillis()
+                }
+                return remoteVoiceCache.ifEmpty { fallbackRemoteVoices() }
+            }
+        }
+        // Usable but stale: refresh off the binder thread.
+        refreshRemoteVoicesAsync(base)
+        return remoteVoiceCache
+    }
+
+    private fun fallbackRemoteVoices(): List<Voice> = listOf(
+        Voice(
+            REMOTE_VOICE_PREFIX + "af",
+            Locale.US,
+            Voice.QUALITY_HIGH,
+            Voice.LATENCY_NORMAL,
+            /* requiresNetworkConnection = */ true,
+            /* features = */ emptySet(),
+        )
+    )
+
+    private fun refreshRemoteVoicesAsync(base: String) {
+        if (!remoteVoiceRefreshInFlight.compareAndSet(false, true)) return
+        remoteVoiceExecutor.execute {
+            try {
+                val discovered = fetchRemoteVoices(base)
+                if (discovered != null && discovered.isNotEmpty()) {
+                    synchronized(this) {
+                        if (remoteBaseUrl() == base) {
+                            remoteVoiceCache = discovered
+                            remoteVoiceCacheUrl = base
+                            remoteVoiceCacheAt = System.currentTimeMillis()
+                        }
+                    }
+                }
+            } finally {
+                remoteVoiceRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    /**
+     * Runs the fetch on the discovery thread and waits briefly. onGetVoices()
+     * is called on the main thread, where a direct socket connect raises
+     * NetworkOnMainThreadException; this keeps the network off that thread
+     * while still letting the first voice-list query return the full list.
+     */
+    private fun fetchRemoteVoicesBlocking(base: String, waitMs: Long = 1_200): List<Voice>? {
+        val result = AtomicReference<List<Voice>?>(null)
+        val latch = CountDownLatch(1)
+        remoteVoiceExecutor.execute {
+            try {
+                result.set(fetchRemoteVoices(base))
+            } finally {
+                latch.countDown()
+            }
+        }
+        return if (latch.await(waitMs, TimeUnit.MILLISECONDS)) result.get() else null
+    }
+
+    /** Returns null when the server is unreachable or the payload is unusable. */
+    private fun fetchRemoteVoices(base: String): List<Voice>? {
+        val url = URL("$base/voices")
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = REMOTE_VOICES_CONNECT_TIMEOUT_MS
+                readTimeout = REMOTE_VOICES_READ_TIMEOUT_MS
+                requestMethod = "GET"
+            }
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                log.w { "remote voice discovery HTTP $code from ${url.host}" }
+                return null
+            }
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val providers = JSONObject(body).optJSONArray("providers") ?: JSONArray()
+            val discovered = LinkedHashMap<String, Voice>()
+            for (p in 0 until providers.length()) {
+                val provider = providers.optJSONObject(p) ?: continue
+                val family = provider.optString("family")
+                val voices = provider.optJSONArray("voices") ?: continue
+                for (v in 0 until voices.length()) {
+                    val entry = voices.optJSONObject(v) ?: continue
+                    val id = entry.optString("id")
+                    if (id.isEmpty()) continue
+                    val name = REMOTE_VOICE_PREFIX + id
+                    discovered[name] = Voice(
+                        name,
+                        parseLocale(entry.optString("language", "en-US")),
+                        if (family == "kokoro") Voice.QUALITY_HIGH else Voice.QUALITY_NORMAL,
+                        Voice.LATENCY_NORMAL,
+                        /* requiresNetworkConnection = */ true,
+                        /* features = */ emptySet(),
+                    )
+                }
+            }
+            val result = discovered.values.sortedBy { it.name }
+            log.i { "remote voice discovery: ${result.size} voices from ${url.host}" }
+            result
+        } catch (t: Throwable) {
+            log.w {
+                "remote voice discovery failed for ${url.host}: " +
+                    (t.message ?: t.javaClass.simpleName)
+            }
+            null
+        } finally {
+            runCatching { connection?.disconnect() }
+        }
+    }
+
+    /**
+     * Streams an utterance from the remote TTS server (phoneme-farm).
+     *
+     * The server answers with chunked PCM16LE mono and an `X-Sample-Rate`
+     * header; chunks are forwarded to the framework as they arrive. Requests
+     * are independent utterances, so cancellation is a socket disconnect.
+     */
+    private fun synthesiseRemote(
+        voice: String,
+        text: String,
+        speechRate: Int,
+        callback: SynthesisCallback,
+    ) {
+        val voiceName = voice.removePrefix(REMOTE_VOICE_PREFIX)
+        val speed = (speechRate / 100f).coerceIn(0.25f, 4f)
+        val url = URL(
+            "${remoteBaseUrl()}/tts?text=" + URLEncoder.encode(text, "UTF-8") +
+                "&voice=" + URLEncoder.encode(voiceName, "UTF-8") +
+                "&speed=" + speed
+        )
+        val started = System.currentTimeMillis()
+        var connection: HttpURLConnection? = null
+        var startedAudio = false
+        try {
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 20000
+                requestMethod = "GET"
+            }
+            remoteConnection = connection
+            // Measure the layers separately: DNS+TCP, request->headers, and
+            // headers->first audio (server-side first-chunk synthesis).
+            connection.connect()
+            val connectedAt = System.currentTimeMillis()
+            val code = connection.responseCode
+            val headersAt = System.currentTimeMillis()
+            if (code != HttpURLConnection.HTTP_OK) {
+                log.e { "remote TTS HTTP $code for $url" }
+                callback.error()
+                return
+            }
+            val sampleRate = connection.getHeaderField("X-Sample-Rate")
+                ?.toIntOrNull() ?: 24000
+            // Report the start only when the first audio arrives: the server
+            // sends headers before it begins synthesising, so starting here
+            // would repeat the "playing while silent" bug fixed elsewhere.
+            // HTTP reads can return an odd number of bytes. Forwarding an odd
+            // count shifts the 16-bit sample grid by one byte for the rest of
+            // the utterance, which the audio hardware renders as white noise.
+            // Keep a one-byte carry so only whole samples are delivered.
+            val buffer = ByteArray(16 * 1024 + 1)
+            var carry = -1
+            connection.inputStream.use { input ->
+                while (!stopRequested) {
+                    var start = 0
+                    if (carry >= 0) {
+                        buffer[0] = carry.toByte()
+                        start = 1
+                    }
+                    val read = input.read(buffer, start, buffer.size - start)
+                    if (read <= 0) break
+                    if (!startedAudio) {
+                        val now = System.currentTimeMillis()
+                        log.i {
+                            "remote timing connect=${connectedAt - started}ms " +
+                                "headers=${headersAt - connectedAt}ms " +
+                                "first_byte=${now - headersAt}ms " +
+                                "total=${now - started}ms"
+                        }
+                    }
+                    val total = start + read
+                    val even = total and 1.inv()
+                    if (!startedAudio) {
+                        if (callback.start(
+                                sampleRate,
+                                AudioFormat.ENCODING_PCM_16BIT,
+                                /* channelCount = */ 1,
+                            ) != TextToSpeech.SUCCESS
+                        ) {
+                            return
+                        }
+                        startedAudio = true
+                    }
+                    var offset = 0
+                    while (offset < even && !stopRequested) {
+                        val take = minOf(callback.maxBufferSize, even - offset)
+                        if (callback.audioAvailable(buffer, offset, take) !=
+                            TextToSpeech.SUCCESS
+                        ) {
+                            return
+                        }
+                        offset += take
+                    }
+                    carry = if (total != even) buffer[total - 1].toInt() and 0xFF else -1
+                }
+            }
+            callback.done()
+            log.i {
+                "remote utterance done in ${System.currentTimeMillis() - started}ms " +
+                    "(voice=$voiceName, ${text.length} chars)"
+            }
+        } catch (t: Throwable) {
+            log.e(t) { "remote TTS failed for ${url.host}" }
+            if (!startedAudio) {
+                callback.error()
+            } else {
+                runCatching { callback.done() }
+            }
+        } finally {
+            remoteConnection = null
+            runCatching { connection?.disconnect() }
+        }
     }
 
     private fun runtimeOrNull(): SherpaTtsRuntime? = runCatching {

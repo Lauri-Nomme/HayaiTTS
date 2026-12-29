@@ -75,7 +75,12 @@ class SherpaTtsRuntime private constructor(
         val tts = engine(voiceId, lengthScale, noiseScale, noiseScaleW, text, languageHint)
         val nSpeakers = runCatching { tts.numSpeakers() }.getOrDefault(0)
         val safeSid = if (nSpeakers > 0) sid.coerceIn(0, nSpeakers - 1) else 0
+        val t0 = System.currentTimeMillis()
         val audio = tts.generateWithCallback(text, safeSid, speed, sink)
+        log.i {
+            "native generate: ${audio.samples.size} samples in " +
+                "${System.currentTimeMillis() - t0}ms (numThreads from settings, sid=$safeSid, speed=$speed)"
+        }
         return SynthesisOutput(sampleRate = audio.sampleRate, samples = audio.samples)
     }
 
@@ -333,7 +338,11 @@ class SherpaTtsRuntime private constructor(
         val noiseWB = noiseBucket(noiseScaleW)
 
         val key = EngineKey(voiceId, kokoroLanguage, lengthB, noiseB, noiseWB, useNnapi, numThreads, maxNumSentences)
-        loaded[key]?.let { return@synchronized it }
+        loaded[key]?.let {
+            log.i { "engine cache hit: $key" }
+            return@synchronized it
+        }
+        log.i { "engine cache MISS: $key (building, threads=$numThreads nnapi=$useNnapi maxSent=$maxNumSentences)" }
         val tts = buildEngine(
             voice = voice,
             family = family,

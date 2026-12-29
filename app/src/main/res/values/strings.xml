@@ -159,6 +159,14 @@
     <string name="settings_max_sentences_subtitle">Maximum number of sentences synthesized in a single JNI call.</string>
     <string name="settings_max_sentences_dialog_title">Select Sentence Limit</string>
     <string name="settings_max_sentences_value">%1$d sentences</string>
+    <string name="settings_remote_tts">Remote TTS server</string>
+    <string name="settings_remote_tts_subtitle">Stream synthesis from a phoneme-farm server.</string>
+    <string name="settings_remote_tts_unset">Not configured</string>
+    <string name="settings_remote_tts_dialog_title">Remote TTS server</string>
+    <string name="settings_remote_tts_dialog_body">Base URL of your phoneme-farm server. Leave empty to disable the remote voice. Changes apply to the next utterance; no restart needed.</string>
+    <string name="settings_remote_tts_hint">http://host:8777</string>
+    <string name="settings_remote_tts_save">Save</string>
+    <string name="settings_remote_tts_clear">Clear</string>
 
     <!-- UI/UX overhaul: quick switcher, featured, reorder, hero, stepper -->
     <string name="library_subtitle">%1$d installed</string>

@@ -58,6 +58,15 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
+
+        // Optional remote TTS provider (phoneme-farm). Set with
+        //   ./gradlew :app:assembleRelease -PremoteTtsUrl=http://host:8777
+        // The emulator reaches the host as 10.0.2.2. Empty = feature disabled.
+        buildConfigField(
+            "String",
+            "REMOTE_TTS_URL",
+            "\"${(project.findProperty("remoteTtsUrl") as String? ?: "").trim()}\"",
+        )
     }
 
     // Release signing reads credentials from `signing.properties` at the repo

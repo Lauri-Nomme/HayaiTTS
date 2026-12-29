@@ -49,6 +49,7 @@ import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -134,6 +135,7 @@ fun SettingsScreen(
     updateViewModel: UpdateViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val remoteUrl by viewModel.remoteUrl.collectAsStateWithLifecycle()
     val cacheClearedBytes by viewModel.cacheClearedBytes.collectAsStateWithLifecycle()
     val updateStatus by updateViewModel.status.collectAsStateWithLifecycle()
     val updateChannel by updateViewModel.updateChannel.collectAsStateWithLifecycle()
@@ -152,6 +154,7 @@ fun SettingsScreen(
     var channelPickerOpen by remember { mutableStateOf(false) }
     var threadsDialogOpen by remember { mutableStateOf(false) }
     var maxSentencesDialogOpen by remember { mutableStateOf(false) }
+    var remoteUrlDialogOpen by remember { mutableStateOf(false) }
     var languagePickerOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val allowedLanguages by viewModel.allowedLanguages.collectAsStateWithLifecycle()
@@ -190,6 +193,8 @@ fun SettingsScreen(
         " " + stringResource(R.string.settings_threads_subtitle)
     val labelMaxSentences = stringResource(R.string.settings_max_sentences) +
         " " + stringResource(R.string.settings_max_sentences_subtitle)
+    val labelRemoteTts = stringResource(R.string.settings_remote_tts) +
+        " " + stringResource(R.string.settings_remote_tts_subtitle)
 
     val labelUpdatesSection = stringResource(R.string.settings_section_updates)
     val labelUpdateChannel = stringResource(R.string.settings_update_channel)
@@ -219,7 +224,7 @@ fun SettingsScreen(
         *state.installedLocales.toTypedArray(),
     )
     val showStorageSection = matches(labelTotalSize, labelClearCache)
-    val showPerfSection = matches(labelNnapi, labelThreads, labelMaxSentences)
+    val showPerfSection = matches(labelNnapi, labelThreads, labelMaxSentences, labelRemoteTts)
     val showUpdatesSection = matches(labelUpdateChannel, labelCurrentVersion, labelCheckUpdates, labelLastChecked)
     val showAboutSection = matches(labelAppName, labelHelp, labelLicense, labelPoweredBy)
 
@@ -465,6 +470,22 @@ fun SettingsScreen(
                     modifier = Modifier.clickableRow { maxSentencesDialogOpen = true },
                 )
             }
+            if (showPerfSection && matches(labelRemoteTts)) item("remote_tts") {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.Language, contentDescription = null) },
+                    headlineContent = { Text(stringResource(R.string.settings_remote_tts)) },
+                    supportingContent = {
+                        Text(
+                            if (remoteUrl.isBlank()) {
+                                stringResource(R.string.settings_remote_tts_unset)
+                            } else {
+                                remoteUrl
+                            },
+                        )
+                    },
+                    modifier = Modifier.clickableRow { remoteUrlDialogOpen = true },
+                )
+            }
 
             if (showUpdatesSection) item("updates_header") { SectionHeader(labelUpdatesSection) }
             if (showUpdatesSection && matches(labelUpdateChannel)) item("update_channel") {
@@ -614,6 +635,14 @@ fun SettingsScreen(
                 maxSentencesDialogOpen = false
             },
             onDismiss = { maxSentencesDialogOpen = false },
+        )
+    }
+
+    if (remoteUrlDialogOpen) {
+        RemoteUrlDialog(
+            current = remoteUrl,
+            onSave = viewModel::setRemoteUrl,
+            onDismiss = { remoteUrlDialogOpen = false },
         )
     }
 
@@ -1010,4 +1039,48 @@ private fun AllowedLanguagesSheet(
             }
         }
     }
+}
+
+@Composable
+private fun RemoteUrlDialog(
+    current: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var draft by remember(current) { mutableStateOf(current) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_remote_tts_dialog_title)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.settings_remote_tts_dialog_body))
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    placeholder = { Text(stringResource(R.string.settings_remote_tts_hint)) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(draft); onDismiss() }) {
+                Text(stringResource(R.string.settings_remote_tts_save))
+            }
+        },
+        dismissButton = {
+            Row {
+                if (current.isNotBlank()) {
+                    TextButton(onClick = { onSave(""); onDismiss() }) {
+                        Text(stringResource(R.string.settings_remote_tts_clear))
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.settings_license_dialog_close))
+                }
+            }
+        },
+    )
 }

@@ -2,6 +2,7 @@ package dev.ahmedmohamed.hayaitts.ui.settings
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ahmedmohamed.hayaitts.core.dispatchers.DispatcherProvider
@@ -117,8 +118,42 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setAllowedLanguages(value) }
     }
 
+    // ── Remote TTS provider (phoneme-farm) ─────────────────────────────────
+    // Stored in SharedPreferences, not DataStore: the TTS engine resolves the
+    // URL synchronously on the synthesis thread, and the adb broadcast
+    // receiver (RemoteConfigReceiver) writes the same file.
+    private val remotePrefs =
+        context.getSharedPreferences(REMOTE_PREFS, Context.MODE_PRIVATE)
+
+    private val _remoteUrl = MutableStateFlow(
+        remotePrefs.getString(REMOTE_URL_KEY, null).orEmpty(),
+    )
+
+    /** Configured phoneme-farm base URL; empty disables the `remote:` voices. */
+    val remoteUrl: StateFlow<String> = _remoteUrl.asStateFlow()
+
+    private val remoteUrlListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == REMOTE_URL_KEY) {
+                _remoteUrl.value = remotePrefs.getString(REMOTE_URL_KEY, null).orEmpty()
+            }
+        }
+
     init {
         refreshInstalledSize()
+        remotePrefs.registerOnSharedPreferenceChangeListener(remoteUrlListener)
+        _remoteUrl.value = remotePrefs.getString(REMOTE_URL_KEY, null).orEmpty()
+    }
+
+    override fun onCleared() {
+        remotePrefs.unregisterOnSharedPreferenceChangeListener(remoteUrlListener)
+        super.onCleared()
+    }
+
+    /** Persists the base URL; blank clears it (remote voices disappear). */
+    fun setRemoteUrl(value: String) {
+        val clean = value.trim().trimEnd('/')
+        remotePrefs.edit().putString(REMOTE_URL_KEY, clean).apply()
     }
 
     fun setWifiOnly(value: Boolean) {
@@ -205,4 +240,9 @@ class SettingsViewModel(
         cacheClearedEvents.value = null
     }
 
+    companion object {
+        /** Must match RemoteConfigReceiver and HayaiTtsService. */
+        const val REMOTE_PREFS = "hayai_remote"
+        const val REMOTE_URL_KEY = "url"
+    }
 }

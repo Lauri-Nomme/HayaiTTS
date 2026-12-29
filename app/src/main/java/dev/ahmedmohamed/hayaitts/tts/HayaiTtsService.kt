@@ -160,6 +160,44 @@ class HayaiTtsService : TextToSpeechService() {
         }
     }
 
+    /**
+     * Picks the voice used when the framework requests a language without an
+     * explicit voice (TextToSpeech.setLanguage, Select to Speak / Read aloud).
+     *
+     * The base implementation derives a BCP-47 tag from the (lang, country,
+     * variant) triple and validates it with [onIsValidVoiceName]. Hayai's
+     * voice names are catalog ids or `remote:<speaker>`, not locale tags, so
+     * that check fails and the framework reports "Couldn't find the default
+     * voice" — even when a configured remote provider (or a local voice) is
+     * available.
+     *
+     * Select the first advertised voice whose locale matches the requested
+     * language, falling back to the first advertised voice so a configured
+     * provider is always usable.
+     */
+    override fun onGetDefaultVoiceNameFor(
+        lang: String?,
+        country: String?,
+        variant: String?,
+    ): String? {
+        val voices = onGetVoices()
+        if (voices.isEmpty()) return null
+        if (!lang.isNullOrEmpty()) {
+            val requestedLanguage = lang.trim()
+            val requestedTag = buildBcp47(lang, country, variant)
+            val requested = if (requestedTag.isNotEmpty()) parseLocale(requestedTag) else null
+            voices.firstOrNull { voice ->
+                val locale = voice.locale
+                locale.language.equals(requestedLanguage, ignoreCase = true) ||
+                    runCatching { locale.isO3Language }
+                        .getOrNull()
+                        ?.equals(requestedLanguage, ignoreCase = true) == true ||
+                    (requested != null && locale.language.equals(requested.language, true))
+            }?.let { return it.name }
+        }
+        return voices.first().name
+    }
+
     override fun onIsValidVoiceName(name: String?): Int =
         if (isRemoteVoice(name) || resolveVoiceName(name) != null) {
             TextToSpeech.SUCCESS
